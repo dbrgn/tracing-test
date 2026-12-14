@@ -36,7 +36,10 @@
 //!     // Local log
 //!     info!("This is being logged on the info level");
 //!
-//!     // Log from a spawned task (which runs in a separate thread)
+//!     // Log from a spawned task. Note that `#[tokio::test]` uses the
+//!     // current-thread runtime by default, so this future is polled on the
+//!     // same thread and the span is still entered. See "Limitations" below:
+//!     // on a multi-thread runtime the span does NOT propagate.
 //!     tokio::spawn(async {
 //!         warn!("This is being logged on the warn level from a spawned task");
 //!     })
@@ -58,6 +61,78 @@
 //! }
 //! ```
 //!
+//! ## Limitations: logs from other threads have no span prefix
+//!
+//! The injected span is entered with [`Span::enter`], which is **thread-local**:
+//! the span is entered only on the thread that runs the test body. A future that
+//! is polled on a *different* thread therefore logs **without** the `{test_name}:`
+//! prefix, and `logs_contain` (which filters on that prefix) will not see it —
+//! even though the event did reach the buffer.
+//!
+//! This matters as soon as you switch to a multi-thread runtime:
+//!
+//! ```rust
+//! # use tracing::warn;
+//! # use tracing_test::traced_test;
+//! #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+//! #[traced_test]
+//! async fn spawned_task_loses_the_span() {
+//!     tokio::spawn(async { warn!("from another thread"); }).await.unwrap();
+//!     // Fails: the log line has no `<test name>:` prefix.
+//!     assert!(!logs_contain("from another thread"));
+//! }
+//! ```
+//!
+//! If you need those logs, give the task its own span with
+//! [`Instrument`](tracing::Instrument). The log line then carries
+//! `{test_name}:{your_span}:`, so the prefix filter still matches:
+//!
+//! ```rust
+//! # use tracing::{warn, Instrument};
+//! # use tracing_test::traced_test;
+//! #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+//! #[traced_test]
+//! async fn instrument_the_task() {
+//!     let span = tracing::info_span!("task");
+//!     tokio::spawn(async { warn!("from another thread"); }.instrument(span))
+//!         .await
+//!         .unwrap();
+//!     assert!(logs_contain("from another thread"));
+//! }
+//! ```
+//!
+//! The same applies to plain `std::thread::spawn`: enter the span inside the
+//! thread, or instrument it.
+//!
+//! ## Limitations: only the first line of a multi-line message carries the prefix
+//!
+//! A message containing `\n` is written as several lines, but the subscriber
+//! emits the span prefix only once, at the start of the event:
+//!
+//! ```text
+//! 2026-01-01T00:00:00Z  WARN my_test: my_crate: first line
+//! second line
+//! ```
+//!
+//! The continuation lines have no span prefix, so `logs_contain` cannot
+//! attribute them to any test and will not find them:
+//!
+//! ```rust
+//! # use tracing::warn;
+//! # use tracing_test::traced_test;
+//! #[traced_test]
+//! fn multi_line_message() {
+//!     warn!("first line\nSECOND_LINE");
+//!     assert!(logs_contain("first line"));
+//!     // Fails: the continuation line carries no span prefix.
+//!     assert!(!logs_contain("SECOND_LINE"));
+//! }
+//! multi_line_message();
+//! ```
+//!
+//! Assert on the first line, or log the details as separate events (or
+//! structured fields) instead of embedding newlines in one message.
+//!
 //! Done! You can write assertions using one of two injected functions:
 //!
 //! - `logs_contain(&str) -> bool`: Use this within an `assert!` call to ensure
@@ -76,13 +151,13 @@
 //! use tracing_test::traced_test;
 //!
 //! #[traced_test]
-//! #[test]
 //! fn plain_old_test() {
 //!     assert!(!logs_contain("Logging from a non-async test"));
 //!     info!("Logging from a non-async test");
 //!     assert!(logs_contain("Logging from a non-async test"));
 //!     assert!(!logs_contain("This was never logged"));
 //! }
+//! plain_old_test();
 //! ```
 //!
 //! ## Rationale / Why You Need This
@@ -110,9 +185,12 @@
 //! name, which helps when debugging.
 //!
 //! Finally, a function called `logs_contain(value: &str)` is injected into every
-//! annotated test. It filters the logs in the buffer to include only lines
-//! containing ` {span_name}: ` and then searches the value in the matching log
-//! lines. This can be used to assert that a message was logged during a test.
+//! annotated test. It keeps only the lines whose span chain contains the test's
+//! name as a whole component, then searches the value in those lines. This can be
+//! used to assert that a message was logged during a test.
+//!
+//! The name must be a span in the line's prefix, not a substring of the message:
+//! a test that logs the text `victim: ...` cannot satisfy `victim`'s assertions.
 //!
 //! ## Per-crate Filtering
 //!

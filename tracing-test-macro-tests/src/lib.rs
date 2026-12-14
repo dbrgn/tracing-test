@@ -84,4 +84,64 @@ mod tests {
             }
         });
     }
+
+    /// A `tokio::spawn`ed task on **another thread** does not carry the scope prefix. That is a
+    /// `tracing` semantic, not a defect in this crate. It is pinned as a test because the upstream
+    /// docs once claimed spawned tasks are captured too — true for the default `#[tokio::test]`
+    /// (current-thread runtime), but the same assertion silently becomes a false negative as soon
+    /// as a user switches to `multi_thread` after reading the old "runs in a separate thread" note.
+    ///
+    /// This asserts the **real** semantic: under `multi_thread` the spawned log has no scope
+    /// prefix, so `logs_contain` cannot see it; capturing it requires `.instrument(span)`.
+    /// If this crate ever implements cross-thread propagation this test turns red — then update
+    /// the docs and the test, not the other way round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn spawned_task_on_another_thread_is_not_captured() {
+        const MARKER: &str = "marker-from-another-thread";
+
+        tokio::spawn(async {
+            warn!("{}", MARKER);
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            !logs_contain(MARKER),
+            "a cross-thread spawned log must not carry the scope prefix; if this goes green the \
+             propagation semantic changed and the docs need updating"
+        );
+
+        // Control group: a log written on this thread must be captured, proving the assertion
+        // above is not "captures nothing at all".
+        info!("marker-from-this-thread");
+        assert!(logs_contain("marker-from-this-thread"));
+    }
+
+    /// `.instrument(span)` on the task restores the scope — this is what the docs recommend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn instrumented_spawned_task_is_captured() {
+        use tracing::Instrument;
+
+        const MARKER: &str = "marker-from-instrumented-task";
+        let span = tracing::info_span!("child_span");
+
+        tokio::spawn(
+            async {
+                warn!("{}", MARKER);
+            }
+            .instrument(span),
+        )
+        .await
+        .unwrap();
+
+        // The line carries `<test>:child_span:` and `logs_contain` filters on `<test>:`, so it is
+        // visible.
+        assert!(
+            logs_contain(MARKER),
+            "an instrumented task must be captured; a failure here means the documented recipe \
+             stopped working"
+        );
+    }
 }
