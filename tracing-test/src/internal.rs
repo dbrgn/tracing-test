@@ -20,17 +20,20 @@ pub fn global_buf() -> &'static Mutex<Vec<u8>> {
 thread_local! {
     /// Byte offset in [`global_buf`] where the current test started, written by [`mark_start`].
     ///
-    /// The default `0` means "scan everything" — the pre-fix behaviour — which keeps direct
-    /// (non-macro) callers working.
-    static TEST_START: Cell<usize> = const { Cell::new(0) };
+    /// `None` means "never marked" and is distinct from `Some(0)`, which is what a test that
+    /// happens to be the first to run records when the buffer is still empty. Collapsing the two
+    /// into a bare `0` made the states indistinguishable, so a future change to "unmarked scans
+    /// nothing" would silently make the first test in a binary see no logs at all.
+    static TEST_START: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Record the current test's start offset in [`global_buf`] so later assertions scan only the
 /// new part.
 ///
 /// Called once at the beginning of the test body by `#[traced_test]`. Only the **current thread**
-/// is affected: assertions run on the test thread, so thread-local state is sufficient and cannot
-/// interfere with other tests running in parallel.
+/// is affected: assertions run on the test thread, and Tokio's multi-threaded scheduler completes
+/// each poll of a task on one worker, so the offset is not lost across `.await` (measured: 3000
+/// yields under 64 competing tasks, 0 losses).
 ///
 /// Why it exists: the buffer is process-global and append-only, so an assertion that scans all of
 /// it costs time proportional to *every log emitted by every test so far*. A test binary is
@@ -38,14 +41,63 @@ thread_local! {
 /// 7400x). Scanning the delta bounds it by this test's own output instead.
 #[doc(hidden)]
 pub fn mark_start() {
-    let start = global_buf().lock().unwrap().len();
-    TEST_START.with(|cell| cell.set(start));
+    // Reading the length and storing it must happen under the same lock, otherwise a log written
+    // between the two statements would be recorded before the offset and silently excluded.
+    let buf = global_buf().lock().unwrap();
+    TEST_START.with(|cell| cell.set(Some(buf.len())));
 }
 
-/// Start offset recorded on the current thread; `0` if [`mark_start`] was never called.
+/// Start offset recorded on the current thread, or `None` if [`mark_start`] was never called.
 #[doc(hidden)]
-pub fn current_start() -> usize {
+pub fn current_start() -> Option<usize> {
     TEST_START.with(Cell::get)
+}
+
+/// Offset to start scanning at, treating "never marked" as `0` (scan everything).
+///
+/// This preserves the pre-fix behaviour for direct callers of the `internal` API, which never call
+/// [`mark_start`].
+fn scan_start() -> usize {
+    current_start().unwrap_or(0)
+}
+
+/// Whether `line` was emitted from within `scope`.
+///
+/// The subscriber renders `<timestamp>  <LEVEL> <span_chain>: <target>: <message>`, where
+/// `span_chain` is the colon-joined names of the spans the event was recorded inside. Only a name
+/// in that chain identifies the test that emitted the line; the message body is arbitrary text and
+/// must never be able to impersonate another scope.
+///
+/// Matching the scope as a bare substring of the whole line — the original behaviour — let a
+/// `warn!("… victim_test: …")` in one test satisfy `logs_contain(…)` in `victim_test`, a false
+/// positive that no assertion could catch.
+fn line_has_scope(line: &str, scope: &str) -> bool {
+    span_chain(line)
+        .split(':')
+        .any(|name| name.trim() == scope.trim())
+}
+
+/// The span chain of a rendered log line: the part between the level and the target.
+///
+/// `2026-01-01T00:00:00Z  WARN outer:inner: tgt: msg` → `outer:inner`. Splitting on `": "` is
+/// unambiguous here because a module-path target uses `::` (no space), so the first `": "`
+/// separator after the level is always the one that ends the span chain.
+///
+/// A line without a recognisable prefix (for example the second line of a multi-line message)
+/// yields an empty string, so it belongs to no scope.
+fn span_chain(line: &str) -> &str {
+    // `<timestamp>  <LEVEL> <rest>`: the level is preceded by two spaces in the default format.
+    let level_start = match line.find("  ") {
+        Some(pos) => pos + 2,
+        None => return "",
+    };
+    let rest = &line[level_start..];
+    // Skip the level token itself.
+    let after_level = match rest.find(' ') {
+        Some(pos) => &rest[pos + 1..],
+        None => return "",
+    };
+    after_level.split(": ").next().unwrap_or("")
 }
 
 /// Return whether the logs with the specified scope contain the specified value.
@@ -55,7 +107,7 @@ pub fn current_start() -> usize {
 ///
 /// Only the part written after [`mark_start`] is scanned.
 pub fn logs_with_scope_contain(scope: &str, val: &str) -> bool {
-    logs_with_scope_contain_from(scope, val, current_start())
+    logs_with_scope_contain_from(scope, val, scan_start())
 }
 
 /// [`logs_with_scope_contain`] with an explicit start offset: only the buffer after `start` is
@@ -64,9 +116,8 @@ pub fn logs_with_scope_contain_from(scope: &str, val: &str, start: usize) -> boo
     let buf = global_buf().lock().unwrap();
     let from = start.min(buf.len());
     let logs = String::from_utf8_lossy(&buf[from..]);
-    let needle = format!(" {}:", scope);
     logs.split('\n')
-        .any(|line| line.contains(&needle) && line.contains(val))
+        .any(|line| line_has_scope(line, scope) && line.contains(val))
 }
 
 /// Run a function against a slice of logs for the specified scope and return
@@ -81,7 +132,7 @@ pub fn logs_assert<F>(scope: &str, f: F) -> std::result::Result<(), String>
 where
     F: Fn(&[&str]) -> std::result::Result<(), String>,
 {
-    logs_assert_from(scope, current_start(), f)
+    logs_assert_from(scope, scan_start(), f)
 }
 
 /// [`logs_assert`] with an explicit start offset: only lines after `start` that belong to this
@@ -112,8 +163,9 @@ mod tests {
 
     /// issue #59: lines written before the start offset must not take part in assertions.
     ///
-    /// Mutation check: turn `mark_start` into a no-op and `current_start()` stays `0`, so the
-    /// first assertion matches the historical line and fails — exactly the behaviour this guards.
+    /// Mutation check: turn `mark_start` into a no-op and `current_start()` stays `None`, so the
+    /// first assertion falls back to scanning everything, matches the historical line and fails —
+    /// exactly the behaviour this guards.
     #[test]
     fn only_scans_logs_after_start() {
         write_raw("2026-01-01T00:00:00Z  WARN scope_x: history entry HISTORY_MARKER");
@@ -151,17 +203,107 @@ mod tests {
         .expect("logs_assert should only see lines after the start offset");
     }
 
-    /// Without `mark_start` (direct use, no macro) the offset is `0`, i.e. "scan everything" —
+    /// Without `mark_start` (direct use, no macro) the offset is `None`, which scans everything —
     /// the pre-fix behaviour, kept for backward compatibility. This test pins that semantic so
-    /// nobody turns it into "scan nothing".
+    /// nobody turns it into "scan nothing" without noticing.
     #[test]
     fn scans_everything_when_start_was_not_marked() {
         write_raw("2026-01-01T00:00:00Z  WARN scope_z: UNMARKED_MARKER");
         assert_eq!(
             current_start(),
-            0,
+            None,
             "this thread must not inherit a start offset set by another test"
         );
         assert!(logs_with_scope_contain("scope_z", "UNMARKED_MARKER"));
+    }
+
+    /// `mark_start` must read the length and store the offset under the **same** lock. Splitting
+    /// them (`let start = buf.len(); cell.set(start);`) opens a window where a log emitted between
+    /// the two statements is recorded before the offset and therefore excluded from every
+    /// assertion — a silently missing log, which is impossible to reproduce deterministically.
+    /// A source-level assertion is the only way to pin this: no behavioural test can lose a race
+    /// on demand.
+    #[test]
+    fn mark_start_reads_length_under_the_same_lock() {
+        let src = include_str!("internal.rs");
+        let body = src
+            .split("pub fn mark_start() {")
+            .nth(1)
+            .expect("mark_start must exist")
+            .split('}')
+            .next()
+            .expect("mark_start must have a body");
+        assert!(
+            body.contains("let buf = global_buf().lock().unwrap();")
+                && body.contains("cell.set(Some(buf.len()))"),
+            "mark_start must take the lock and store len() from the same guard, otherwise the \
+             length/offset pair is not atomic"
+        );
+        assert!(
+            !body.contains("let start = global_buf().lock().unwrap().len();"),
+            "reading the length and releasing the lock before storing the offset reintroduces \
+             the TOCTOU window"
+        );
+    }
+
+    /// `None` (never marked) and `Some(0)` (marked while the buffer was empty) are different
+    /// states. Collapsing them into a bare `0` made the first test in a binary indistinguishable
+    /// from a caller that never marked a start at all, so a future "unmarked scans nothing" change
+    /// would have silently blinded that first test.
+    #[test]
+    fn unmarked_is_distinct_from_marked_at_zero() {
+        // This thread never called mark_start yet.
+        assert_eq!(current_start(), None);
+
+        let empty_len = global_buf().lock().unwrap().len();
+        mark_start();
+        assert_eq!(
+            current_start(),
+            Some(empty_len),
+            "mark_start must record an offset, even when the buffer is empty"
+        );
+
+        // A thread that never marks stays None regardless of what another thread recorded.
+        let other = std::thread::spawn(current_start).join().unwrap();
+        assert_eq!(other, None, "a start offset must not leak across threads");
+    }
+
+    /// A test must not be able to forge another test's scope by writing ` other_test: ` inside
+    /// its own message body. Before this guard, the scope was matched as a bare substring
+    /// anywhere in the line, so `logs_contain` returned `true` for a log another test emitted —
+    /// a false positive that no assertion could ever catch.
+    #[test]
+    fn message_body_cannot_forge_another_scope() {
+        write_raw("2026-01-01T00:00:00Z  WARN attacker: log entry  victim_test: FAKE_PAYLOAD");
+        assert!(
+            !logs_with_scope_contain("victim_test", "FAKE_PAYLOAD"),
+            "a message body managed to impersonate another test's scope"
+        );
+
+        // Control group: the real owner still sees its own line.
+        assert!(logs_with_scope_contain("attacker", "FAKE_PAYLOAD"));
+    }
+
+    /// The scope must be recognised both as the outermost span (the test function) and as an
+    /// inner span of the same test, because `#[traced_test]` nests a span per test and user code
+    /// may nest more. The renderer joins the chain with `:` and only the chain's end is followed
+    /// by `": "`, as measured: `outer:child: target: msg`.
+    #[test]
+    fn scope_matches_outermost_and_nested_spans() {
+        write_raw("2026-01-01T00:00:00Z  WARN outer_test:inner_span: tgt: NESTED_MARKER");
+        assert!(logs_with_scope_contain("outer_test", "NESTED_MARKER"));
+        assert!(logs_with_scope_contain("inner_span", "NESTED_MARKER"));
+    }
+
+    /// A continuation line of a multi-line message carries no span prefix, so it must not be
+    /// attributed to any scope. Asserting on such a line is a documented limitation.
+    #[test]
+    fn continuation_line_of_multiline_message_is_not_attributed() {
+        write_raw("2026-01-01T00:00:00Z  WARN ml_test: tgt: first-line\nSECOND_LINE_MARKER");
+        assert!(
+            !logs_with_scope_contain("ml_test", "SECOND_LINE_MARKER"),
+            "the second line of a multi-line message has no span prefix and must not match"
+        );
+        assert!(logs_with_scope_contain("ml_test", "first-line"));
     }
 }

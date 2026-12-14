@@ -104,6 +104,35 @@
 //! The same applies to plain `std::thread::spawn`: enter the span inside the
 //! thread, or instrument it.
 //!
+//! ## Limitations: only the first line of a multi-line message carries the prefix
+//!
+//! A message containing `\n` is written as several lines, but the subscriber
+//! emits the span prefix only once, at the start of the event:
+//!
+//! ```text
+//! 2026-01-01T00:00:00Z  WARN my_test: my_crate: first line
+//! second line
+//! ```
+//!
+//! The continuation lines have no span prefix, so `logs_contain` cannot
+//! attribute them to any test and will not find them:
+//!
+//! ```rust
+//! # use tracing::warn;
+//! # use tracing_test::traced_test;
+//! #[traced_test]
+//! #[test]
+//! fn multi_line_message() {
+//!     warn!("first line\nSECOND_LINE");
+//!     assert!(logs_contain("first line"));
+//!     // Fails: the continuation line carries no span prefix.
+//!     assert!(!logs_contain("SECOND_LINE"));
+//! }
+//! ```
+//!
+//! Assert on the first line, or log the details as separate events (or
+//! structured fields) instead of embedding newlines in one message.
+//!
 //! Done! You can write assertions using one of two injected functions:
 //!
 //! - `logs_contain(&str) -> bool`: Use this within an `assert!` call to ensure
@@ -156,9 +185,12 @@
 //! name, which helps when debugging.
 //!
 //! Finally, a function called `logs_contain(value: &str)` is injected into every
-//! annotated test. It filters the logs in the buffer to include only lines
-//! containing ` {span_name}: ` and then searches the value in the matching log
-//! lines. This can be used to assert that a message was logged during a test.
+//! annotated test. It keeps only the lines whose span chain contains the test's
+//! name as a whole component, then searches the value in those lines. This can be
+//! used to assert that a message was logged during a test.
+//!
+//! The name must be a span in the line's prefix, not a substring of the message:
+//! a test that logs the text `victim: ...` cannot satisfy `victim`'s assertions.
 //!
 //! ## Per-crate Filtering
 //!
