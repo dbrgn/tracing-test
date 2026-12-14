@@ -36,7 +36,10 @@
 //!     // Local log
 //!     info!("This is being logged on the info level");
 //!
-//!     // Log from a spawned task (which runs in a separate thread)
+//!     // Log from a spawned task. Note that `#[tokio::test]` uses the
+//!     // current-thread runtime by default, so this future is polled on the
+//!     // same thread and the span is still entered. See "Limitations" below:
+//!     // on a multi-thread runtime the span does NOT propagate.
 //!     tokio::spawn(async {
 //!         warn!("This is being logged on the warn level from a spawned task");
 //!     })
@@ -57,6 +60,49 @@
 //!     });
 //! }
 //! ```
+//!
+//! ## Limitations: logs from other threads have no span prefix
+//!
+//! The injected span is entered with [`Span::enter`], which is **thread-local**:
+//! the span is entered only on the thread that runs the test body. A future that
+//! is polled on a *different* thread therefore logs **without** the `{test_name}:`
+//! prefix, and `logs_contain` (which filters on that prefix) will not see it —
+//! even though the event did reach the buffer.
+//!
+//! This matters as soon as you switch to a multi-thread runtime:
+//!
+//! ```rust
+//! # use tracing::warn;
+//! # use tracing_test::traced_test;
+//! #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+//! #[traced_test]
+//! async fn spawned_task_loses_the_span() {
+//!     tokio::spawn(async { warn!("from another thread"); }).await.unwrap();
+//!     // Fails: the log line has no `<test name>:` prefix.
+//!     assert!(!logs_contain("from another thread"));
+//! }
+//! ```
+//!
+//! If you need those logs, give the task its own span with
+//! [`Instrument`](tracing::Instrument). The log line then carries
+//! `{test_name}:{your_span}:`, so the prefix filter still matches:
+//!
+//! ```rust
+//! # use tracing::{warn, Instrument};
+//! # use tracing_test::traced_test;
+//! #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+//! #[traced_test]
+//! async fn instrument_the_task() {
+//!     let span = tracing::info_span!("task");
+//!     tokio::spawn(async { warn!("from another thread"); }.instrument(span))
+//!         .await
+//!         .unwrap();
+//!     assert!(logs_contain("from another thread"));
+//! }
+//! ```
+//!
+//! The same applies to plain `std::thread::spawn`: enter the span inside the
+//! thread, or instrument it.
 //!
 //! Done! You can write assertions using one of two injected functions:
 //!

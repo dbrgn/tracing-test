@@ -100,6 +100,13 @@ pub fn traced_test(_attr: TokenStream, item: TokenStream) -> TokenStream {
         .into(),
     )
     .expect("Could not parse quoted statement enter");
+    let mark_start = parse::<Stmt>(
+        quote! {
+            tracing_test::internal::mark_start();
+        }
+        .into(),
+    )
+    .expect("Could not parse quoted statement mark_start");
     let logs_contain_fn = parse::<Stmt>(
         quote! {
             fn logs_contain(val: &str) -> bool {
@@ -128,10 +135,11 @@ pub fn traced_test(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Inject code into function
     function.block.stmts.insert(0, init);
-    function.block.stmts.insert(1, span);
-    function.block.stmts.insert(2, enter);
-    function.block.stmts.insert(3, logs_contain_fn);
-    function.block.stmts.insert(4, logs_assert_fn);
+    function.block.stmts.insert(1, mark_start);
+    function.block.stmts.insert(2, span);
+    function.block.stmts.insert(3, enter);
+    function.block.stmts.insert(4, logs_contain_fn);
+    function.block.stmts.insert(5, logs_assert_fn);
 
     // Generate token stream
     TokenStream::from(function.to_token_stream())
@@ -157,5 +165,47 @@ mod tests {
 
         let fifth = get_free_scope("test_fn_name5".to_string());
         assert_eq!(fifth, "test_fn_name5");
+    }
+
+    /// Wiring check: the macro must inject `mark_start()`, and it must do so before the
+    /// `logs_contain` implementation (issue #59's incremental scan depends on that offset).
+    ///
+    /// A proc-macro crate cannot call the `proc_macro` API from a unit test to expand at runtime
+    /// (`procedural macro API is used outside of a procedural macro`), so this is a source-level
+    /// assertion: read this file's production section and compare positions. Removing the
+    /// injected line makes this test fail.
+    #[test]
+    fn injects_mark_start_before_the_assertion_helpers() {
+        let src = include_str!("lib.rs");
+        let production = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("this file should have a production section and a test section");
+        // Drop comment lines: explanatory comments mention mark_start, and counting them would
+        // fool this check with its own documentation.
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mark = code.find("tracing_test::internal::mark_start()").expect(
+            "the macro must inject mark_start(); otherwise assertions scan all history (#59)",
+        );
+        let contain = code
+            .find("logs_with_scope_contain")
+            .expect("the macro must inject the logs_contain implementation");
+
+        assert!(
+            mark < contain,
+            "mark_start() must be defined before the logs_contain implementation"
+        );
+        // There must be exactly one mark_start inserted at index 1: init runs at 0 and installs the
+        // subscriber, and the start offset follows immediately. If the index changes the offset
+        // lands somewhere else semantically (e.g. after the span) and tests stay green.
+        assert!(
+            code.contains("insert(1, mark_start)"),
+            "mark_start must be inserted at index 1 (after init, before span)"
+        );
     }
 }
