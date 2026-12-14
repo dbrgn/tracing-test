@@ -144,8 +144,10 @@ where
     let buf = global_buf().lock().unwrap();
     let from = start.min(buf.len());
     let logs = String::from_utf8_lossy(&buf[from..]);
-    let needle = format!(" {}:", scope);
-    let filtered: Vec<&str> = logs.lines().filter(|line| line.contains(&needle)).collect();
+    let filtered: Vec<&str> = logs
+        .lines()
+        .filter(|line| line_has_scope(line, scope))
+        .collect();
     f(&filtered)
 }
 
@@ -282,6 +284,32 @@ mod tests {
 
         // Control group: the real owner still sees its own line.
         assert!(logs_with_scope_contain("attacker", "FAKE_PAYLOAD"));
+
+        // The same guard must cover `logs_assert`. Fixing only `logs_contain` left the forged
+        // line visible through the assertion callback, which is the half a user is more likely to
+        // rely on for field-level checks.
+        logs_assert("victim_test", |lines: &[&str]| {
+            if lines.iter().any(|l| l.contains("FAKE_PAYLOAD")) {
+                return Err(format!(
+                    "logs_assert handed a forged line from another test to victim_test: {:?}",
+                    lines
+                ));
+            }
+            Ok(())
+        })
+        .expect("logs_assert must not attribute another test's message body to victim_test");
+
+        // Control group for logs_assert: the owner does receive its line.
+        logs_assert("attacker", |lines: &[&str]| {
+            if !lines.iter().any(|l| l.contains("FAKE_PAYLOAD")) {
+                return Err(format!(
+                    "attacker did not receive its own line: {:?}",
+                    lines
+                ));
+            }
+            Ok(())
+        })
+        .expect("logs_assert must still see the real owner's line");
     }
 
     /// The scope must be recognised both as the outermost span (the test function) and as an

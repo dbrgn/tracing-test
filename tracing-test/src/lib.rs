@@ -121,13 +121,13 @@
 //! # use tracing::warn;
 //! # use tracing_test::traced_test;
 //! #[traced_test]
-//! #[test]
 //! fn multi_line_message() {
 //!     warn!("first line\nSECOND_LINE");
 //!     assert!(logs_contain("first line"));
 //!     // Fails: the continuation line carries no span prefix.
 //!     assert!(!logs_contain("SECOND_LINE"));
 //! }
+//! multi_line_message();
 //! ```
 //!
 //! Assert on the first line, or log the details as separate events (or
@@ -151,13 +151,13 @@
 //! use tracing_test::traced_test;
 //!
 //! #[traced_test]
-//! #[test]
 //! fn plain_old_test() {
 //!     assert!(!logs_contain("Logging from a non-async test"));
 //!     info!("Logging from a non-async test");
 //!     assert!(logs_contain("Logging from a non-async test"));
 //!     assert!(!logs_contain("This was never logged"));
 //! }
+//! plain_old_test();
 //! ```
 //!
 //! ## Rationale / Why You Need This
